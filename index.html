@@ -1,0 +1,850 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>VOID - Space Mining</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    
+    <!-- Three.js Core & Addons -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/PointerLockControls.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/EffectComposer.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/RenderPass.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/postprocessing/ShaderPass.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/shaders/CopyShader.js"></script>
+
+    <!-- Firebase -->
+    <script type="module">
+        import { initializeApp } from 'https://www.gstatic.com/firebasejs/10.8.1/firebase-app.js';
+        import { getAuth, signInAnonymously, onAuthStateChanged } from 'https://www.gstatic.com/firebasejs/10.8.1/firebase-auth.js';
+        import { getFirestore, doc, setDoc, getDoc } from 'https://www.gstatic.com/firebasejs/10.8.1/firebase-firestore.js';
+
+        window.firebaseModules = { initializeApp, getAuth, signInAnonymously, onAuthStateChanged, getFirestore, doc, setDoc, getDoc };
+    </script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; color: #fff; font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; user-select: none; }
+        #canvas-container { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 1; }
+        
+        /* UI Layers */
+        #ui-layer { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 10; pointer-events: none; }
+        #menu-layer { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; z-index: 20; background: radial-gradient(circle at center, #111 0%, #000 100%); display: flex; flex-direction: column; }
+        
+        .interactive { pointer-events: auto; }
+        
+        /* Crosshair */
+        .crosshair { position: absolute; top: 50%; left: 50%; width: 10px; height: 10px; border: 2px solid rgba(255, 255, 255, 0.5); border-radius: 50%; transform: translate(-50%, -50%); transition: all 0.2s; }
+        .crosshair.mining { border-color: #f39c12; transform: translate(-50%, -50%) scale(1.5); }
+        .crosshair::after { content: ''; position: absolute; top: 50%; left: 50%; width: 2px; height: 2px; background: white; transform: translate(-50%, -50%); }
+
+        /* HUD */
+        .hud-panel { background: rgba(0, 20, 40, 0.6); border: 1px solid rgba(0, 150, 255, 0.3); backdrop-filter: blur(4px); border-radius: 8px; }
+        
+        /* Scan Effect */
+        #scan-overlay { position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; background: radial-gradient(circle at center, transparent 0%, rgba(0, 255, 255, 0.1) 100%); opacity: 0; z-index: 5; pointer-events: none; transition: opacity 0.5s; box-shadow: inset 0 0 100px rgba(0,255,255,0.2); }
+        .scanning #scan-overlay { opacity: 1; animation: scanPulse 2s ease-out; }
+        
+        @keyframes scanPulse {
+            0% { transform: scale(0.8); opacity: 0; }
+            50% { opacity: 1; }
+            100% { transform: scale(1.2); opacity: 0; }
+        }
+
+        /* Notifications */
+        .notification { animation: slideIn 0.3s ease-out, fadeOut 0.5s ease-in 3.5s forwards; }
+        @keyframes slideIn { from { transform: translateY(-20px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+        @keyframes fadeOut { from { opacity: 1; } to { opacity: 0; transform: translateY(-10px); } }
+
+        /* CRT/Helmet Grid */
+        .helmet-grid { position: absolute; top: 0; left: 0; width: 100%; height: 100%; background-image: linear-gradient(rgba(0, 255, 255, 0.03) 1px, transparent 1px), linear-gradient(90deg, rgba(0, 255, 255, 0.03) 1px, transparent 1px); background-size: 20px 20px; pointer-events: none; z-index: 2; opacity: 0.5;}
+    </style>
+</head>
+<body>
+
+    <!-- 3D Canvas -->
+    <div id="canvas-container"></div>
+    <div class="helmet-grid" id="helmet-grid" style="display: none;"></div>
+    <div id="scan-overlay"></div>
+
+    <!-- In-Game HUD -->
+    <div id="ui-layer" style="display: none;">
+        <div class="crosshair" id="crosshair"></div>
+        
+        <!-- Inventory -->
+        <div class="absolute top-6 right-6 hud-panel p-4 w-64 interactive">
+            <h2 class="text-blue-300 text-sm font-bold tracking-widest mb-3 uppercase border-b border-blue-900 pb-1">Отсек груза</h2>
+            <div id="inventory-list" class="space-y-2 text-sm text-gray-300">
+                <!-- Items injected here -->
+            </div>
+            <div class="mt-4 text-xs text-gray-500">
+                WASD - Двигаться<br>Shift - Ускорение<br>ЛКМ - Добыча<br>ПКМ - Сканер<br>ESC - Меню
+            </div>
+        </div>
+
+        <!-- Notifications Area -->
+        <div id="notifications-area" class="absolute top-20 left-1/2 transform -translate-x-1/2 flex flex-col items-center space-y-2 pointer-events-none w-96 text-center"></div>
+        
+        <!-- Target Info -->
+        <div id="target-info" class="absolute top-1/2 left-1/2 transform translate-x-10 -translate-y-10 text-xs text-cyan-400 font-mono tracking-wider" style="display: none;">
+            [СКАНИРОВАНИЕ...]<br>ОБЪЕКТ: АСТЕРОИД
+        </div>
+    </div>
+
+    <!-- Main Menu -->
+    <div id="menu-layer">
+        <div class="flex-1 flex flex-col items-center justify-center relative">
+            
+            <h1 class="text-9xl font-black tracking-[1rem] text-transparent bg-clip-text bg-gradient-to-b from-gray-100 to-gray-800 drop-shadow-[0_0_30px_rgba(255,255,255,0.2)]">
+                VOID
+            </h1>
+            <p class="text-gray-500 tracking-[0.5rem] mt-4 text-sm">ПОГРУЖЕНИЕ В ПУСТОТУ</p>
+            
+            <div class="mt-16 text-center space-y-4">
+                <button id="btn-play" class="interactive px-12 py-4 bg-white text-black font-bold tracking-widest hover:bg-cyan-400 hover:text-black transition-all duration-300 shadow-[0_0_20px_rgba(255,255,255,0.2)] hover:shadow-[0_0_30px_rgba(0,255,255,0.6)]">
+                    НОВАЯ ЭКСПЕДИЦИЯ
+                </button>
+                <div id="loading-text" class="text-gray-600 text-sm tracking-widest hidden animate-pulse">ИНИЦИАЛИЗАЦИЯ СИСТЕМ...</div>
+            </div>
+        </div>
+
+        <!-- Bottom Left Menu -->
+        <div class="absolute bottom-10 left-10 flex flex-col space-y-4">
+            <button id="btn-continue" class="interactive text-left text-2xl font-light tracking-widest text-gray-600 cursor-not-allowed transition-colors" disabled>
+                ПРОДОЛЖИТЬ
+            </button>
+            <button id="btn-settings" class="interactive text-left text-2xl font-light tracking-widest text-gray-400 hover:text-white transition-colors">
+                НАСТРОЙКИ
+            </button>
+            
+            <div id="settings-panel" class="hidden hud-panel p-6 mt-4 w-80">
+                <h3 class="text-cyan-400 font-bold mb-4 tracking-widest">СИСТЕМЫ</h3>
+                <label class="flex items-center space-x-3 text-sm text-gray-300 cursor-pointer interactive">
+                    <input type="checkbox" id="setting-sound" checked class="form-checkbox text-cyan-500 bg-gray-900 border-gray-700">
+                    <span>Атмосферный звук</span>
+                </label>
+                <label class="flex items-center space-x-3 text-sm text-gray-300 cursor-pointer interactive mt-3">
+                    <input type="checkbox" id="setting-fx" checked class="form-checkbox text-cyan-500 bg-gray-900 border-gray-700">
+                    <span>Искажение визора (Рыбий глаз)</span>
+                </label>
+            </div>
+        </div>
+        
+        <div class="absolute bottom-10 right-10 text-xs text-gray-700 font-mono text-right">
+            СТАТУС ПОДКЛЮЧЕНИЯ К БАЗЕ: <span id="db-status" class="text-yellow-600">ОЖИДАНИЕ</span><br>
+            v 1.0.0
+        </div>
+    </div>
+
+    <script>
+        // --- GAME CONSTANTS & STATE ---
+        const ORE_TYPES = [
+            { id: 'iron', name: 'Феррум (Железо)', color: 0x8899aa, desc: 'Базовый строительный материал для обшивки.', rarity: 0.5 },
+            { id: 'cobalt', name: 'Кобальт-60', color: 0x3366ff, desc: 'Используется в системах охлаждения реактора.', rarity: 0.3 },
+            { id: 'emerald', name: 'Космический Изумруд', color: 0x11ff44, desc: 'Высокочастотный кристалл для оптики связи.', rarity: 0.15 },
+            { id: 'voidstone', name: 'Камень Пустоты', color: 0xaa22ff, desc: 'Аномальная материя. Свойства неизвестны.', rarity: 0.05 }
+        ];
+
+        let gameState = {
+            inventory: { iron: 0, cobalt: 0, emerald: 0, voidstone: 0 },
+            userId: null,
+            audioEnabled: true,
+            fxEnabled: true,
+            isPlaying: false
+        };
+
+        // --- FIREBASE SETUP ---
+        let db, auth;
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'void-space-game';
+        
+        async function initFirebase() {
+            try {
+                if (!window.firebaseModules) {
+                    setTimeout(initFirebase, 100);
+                    return;
+                }
+                const { initializeApp, getAuth, signInAnonymously, onAuthStateChanged, getFirestore } = window.firebaseModules;
+                
+                // Use injected config or fallback empty config (will fail gracefully if no real config)
+                const configRaw = typeof __firebase_config !== 'undefined' ? __firebase_config : '{}';
+                const firebaseConfig = JSON.parse(configRaw);
+                
+                if (Object.keys(firebaseConfig).length === 0) {
+                    document.getElementById('db-status').innerText = 'АВТОНОМНЫЙ РЕЖИМ';
+                    document.getElementById('db-status').className = 'text-gray-500';
+                    enableContinueIfLocal(); // Fallback for testing environments
+                    return;
+                }
+
+                const app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+
+                onAuthStateChanged(auth, async (user) => {
+                    if (user) {
+                        gameState.userId = user.uid;
+                        document.getElementById('db-status').innerText = 'ОНЛАЙН (' + user.uid.substring(0,5) + '...)';
+                        document.getElementById('db-status').className = 'text-green-500';
+                        await loadProgress();
+                    } else {
+                        await signInAnonymously(auth);
+                    }
+                });
+                
+                if(!auth.currentUser) await signInAnonymously(auth);
+
+            } catch (error) {
+                console.error("Firebase init error:", error);
+                document.getElementById('db-status').innerText = 'ОШИБКА СВЯЗИ';
+                document.getElementById('db-status').className = 'text-red-500';
+            }
+        }
+
+        async function saveProgress() {
+            if (!db || !gameState.userId) return;
+            try {
+                const { doc, setDoc } = window.firebaseModules;
+                // Rule 1: Strict Paths
+                const saveRef = doc(db, 'artifacts', appId, 'users', gameState.userId, 'savedata', 'inventory');
+                await setDoc(saveRef, gameState.inventory);
+            } catch (e) { console.error("Save failed", e); }
+        }
+
+        async function loadProgress() {
+            if (!db || !gameState.userId) return;
+            try {
+                const { doc, getDoc } = window.firebaseModules;
+                const saveRef = doc(db, 'artifacts', appId, 'users', gameState.userId, 'savedata', 'inventory');
+                const docSnap = await getDoc(saveRef);
+                
+                if (docSnap.exists()) {
+                    gameState.inventory = docSnap.data();
+                    const totalItems = Object.values(gameState.inventory).reduce((a, b) => a + b, 0);
+                    if (totalItems > 0) {
+                        const btnContinue = document.getElementById('btn-continue');
+                        btnContinue.disabled = false;
+                        btnContinue.className = "interactive text-left text-2xl font-bold tracking-widest text-white hover:text-cyan-400 transition-colors drop-shadow-[0_0_10px_rgba(0,255,255,0.5)]";
+                    }
+                    updateInventoryUI();
+                }
+            } catch (e) { console.error("Load failed", e); }
+        }
+
+        function enableContinueIfLocal() {
+            // Mock for testing without firebase credentials
+            gameState.inventory = { iron: 5, cobalt: 0, emerald: 0, voidstone: 0 };
+            const btnContinue = document.getElementById('btn-continue');
+            btnContinue.disabled = false;
+            btnContinue.className = "interactive text-left text-2xl font-bold tracking-widest text-white hover:text-cyan-400 transition-colors";
+        }
+
+
+        // --- AUDIO ENGINE (Procedural Space Drone) ---
+        let audioCtx, droneOsc, droneGain, lfo;
+        function initAudio() {
+            if (!gameState.audioEnabled) return;
+            if (audioCtx) return; // Already init
+
+            const AudioContext = window.AudioContext || window.webkitAudioContext;
+            audioCtx = new AudioContext();
+            
+            // Sub-bass drone
+            droneOsc = audioCtx.createOscillator();
+            droneGain = audioCtx.createGain();
+            
+            droneOsc.type = 'sine';
+            droneOsc.frequency.value = 45; // Low frequency
+            
+            // LFO for slow breathing effect
+            lfo = audioCtx.createOscillator();
+            const lfoGain = audioCtx.createGain();
+            
+            lfo.type = 'sine';
+            lfo.frequency.value = 0.05; // Very slow
+            lfoGain.gain.value = 10;
+            
+            lfo.connect(lfoGain);
+            lfoGain.connect(droneOsc.frequency);
+            
+            // Filter to make it muffled
+            const filter = audioCtx.createBiquadFilter();
+            filter.type = 'lowpass';
+            filter.frequency.value = 200;
+
+            // White noise for cosmic background
+            const bufferSize = audioCtx.sampleRate * 2;
+            const noiseBuffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+            const output = noiseBuffer.getChannelData(0);
+            for (let i = 0; i < bufferSize; i++) { output[i] = Math.random() * 2 - 1; }
+            
+            const noise = audioCtx.createBufferSource();
+            noise.buffer = noiseBuffer;
+            noise.loop = true;
+            const noiseFilter = audioCtx.createBiquadFilter();
+            noiseFilter.type = 'lowpass';
+            noiseFilter.frequency.value = 800;
+            const noiseGain = audioCtx.createGain();
+            noiseGain.gain.value = 0.02; // Very quiet
+
+            noise.connect(noiseFilter);
+            noiseFilter.connect(noiseGain);
+            noiseGain.connect(audioCtx.destination);
+            
+            droneOsc.connect(filter);
+            filter.connect(droneGain);
+            droneGain.connect(audioCtx.destination);
+            
+            droneGain.gain.value = 0;
+            droneGain.gain.linearRampToValueAtTime(0.4, audioCtx.currentTime + 5);
+
+            droneOsc.start();
+            lfo.start();
+            noise.start();
+        }
+
+        function playMineSound() {
+            if (!audioCtx || !gameState.audioEnabled) return;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = 'square';
+            osc.frequency.setValueAtTime(150, audioCtx.currentTime);
+            osc.frequency.exponentialRampToValueAtTime(40, audioCtx.currentTime + 0.1);
+            
+            gain.gain.setValueAtTime(0.3, audioCtx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.2);
+            
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 0.2);
+        }
+
+        function playScanSound() {
+            if (!audioCtx || !gameState.audioEnabled) return;
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(800, audioCtx.currentTime);
+            osc.frequency.linearRampToValueAtTime(1200, audioCtx.currentTime + 0.5);
+            
+            gain.gain.setValueAtTime(0, audioCtx.currentTime);
+            gain.gain.linearRampToValueAtTime(0.1, audioCtx.currentTime + 0.2);
+            gain.gain.linearRampToValueAtTime(0, audioCtx.currentTime + 1.0);
+            
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start();
+            osc.stop(audioCtx.currentTime + 1.0);
+        }
+
+        // --- THREE.JS ENGINE ---
+        let scene, camera, renderer, composer, controls;
+        let asteroids = [];
+        let particles;
+        
+        // Movement state
+        const velocity = new THREE.Vector3();
+        const direction = new THREE.Vector3();
+        let moveForward = false;
+        let moveBackward = false;
+        let moveLeft = false;
+        let moveRight = false;
+        let isSprinting = false;
+
+        let prevTime = performance.now();
+        const raycaster = new THREE.Raycaster();
+        
+        // Custom Shader for Helmet/Fisheye Distortion
+        const HelmetShader = {
+            uniforms: {
+                "tDiffuse": { value: null },
+                "strength": { value: 0.15 }, // Distortion amount
+                "cylindricalRatio": { value: 2.0 }
+            },
+            vertexShader: `
+                varying vec2 vUv;
+                void main() {
+                    vUv = uv;
+                    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+                }
+            `,
+            fragmentShader: `
+                uniform sampler2D tDiffuse;
+                uniform float strength;
+                varying vec2 vUv;
+                
+                void main() {
+                    vec2 uv = vUv;
+                    vec2 cc = uv - 0.5;
+                    float dist = dot(cc, cc);
+                    uv = uv + cc * (dist * strength);
+                    
+                    // Vignette
+                    float vignette = smoothstep(0.8, 0.2, dist * 2.0);
+                    
+                    // Add slight blue tint at edges for glass effect
+                    vec4 color = texture2D(tDiffuse, uv);
+                    vec3 glassTint = vec3(0.0, 0.1, 0.2) * (1.0 - vignette);
+                    
+                    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+                        gl_FragColor = vec4(0.0, 0.0, 0.0, 1.0);
+                    } else {
+                        gl_FragColor = vec4(color.rgb * vignette + glassTint, 1.0);
+                    }
+                }
+            `
+        };
+
+        function init3D() {
+            const container = document.getElementById('canvas-container');
+            
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x000510, 0.002);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+            
+            renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // optimize
+            container.appendChild(renderer.domElement);
+
+            // Lighting
+            const ambientLight = new THREE.AmbientLight(0x111122);
+            scene.add(ambientLight);
+
+            const sunLight = new THREE.DirectionalLight(0xffeedd, 1);
+            sunLight.position.set(100, 50, -200);
+            scene.add(sunLight);
+            
+            const blueFill = new THREE.PointLight(0x0055ff, 0.5, 500);
+            blueFill.position.set(-100, -50, 100);
+            scene.add(blueFill);
+
+            // Background Stars/Dust
+            const dustGeometry = new THREE.BufferGeometry();
+            const dustCount = 5000;
+            const posArray = new Float32Array(dustCount * 3);
+            for(let i = 0; i < dustCount * 3; i++) {
+                posArray[i] = (Math.random() - 0.5) * 1000;
+            }
+            dustGeometry.setAttribute('position', new THREE.BufferAttribute(posArray, 3));
+            const dustMaterial = new THREE.PointsMaterial({
+                size: 0.5,
+                color: 0x88ccff,
+                transparent: true,
+                opacity: 0.8
+            });
+            particles = new THREE.Points(dustGeometry, dustMaterial);
+            scene.add(particles);
+
+            // Generate Asteroids
+            generateAsteroidField();
+
+            // Controls
+            controls = new THREE.PointerLockControls(camera, document.body);
+
+            // Post-Processing
+            composer = new THREE.EffectComposer(renderer);
+            const renderPass = new THREE.RenderPass(scene, camera);
+            composer.addPass(renderPass);
+
+            if (gameState.fxEnabled) {
+                const effectPass = new THREE.ShaderPass(HelmetShader);
+                effectPass.renderToScreen = true;
+                composer.addPass(effectPass);
+            } else {
+                // If fx disabled, just render scene
+                const copyPass = new THREE.ShaderPass(THREE.CopyShader);
+                copyPass.renderToScreen = true;
+                composer.addPass(copyPass);
+            }
+
+            window.addEventListener('resize', onWindowResize, false);
+            setupInputBindings();
+            
+            // Start Loop
+            animate();
+        }
+
+        function generateAsteroidField() {
+            // Materials base
+            const baseMat = new THREE.MeshStandardMaterial({ 
+                color: 0x555555, 
+                roughness: 0.9, 
+                metalness: 0.1,
+                flatShading: true 
+            });
+
+            for (let i = 0; i < 200; i++) {
+                // Determine ore type based on rarity
+                const rand = Math.random();
+                let selectedOre = ORE_TYPES[0]; // default Iron
+                let cumul = 0;
+                for (const ore of ORE_TYPES) {
+                    cumul += ore.rarity;
+                    if (rand <= cumul) { selectedOre = ore; break; }
+                }
+
+                // Create geometry with randomized vertices for asteroid look
+                const radius = Math.random() * 8 + 2;
+                const geometry = new THREE.IcosahedronGeometry(radius, Math.floor(Math.random() * 2)); // Low poly
+                
+                const pos = geometry.attributes.position;
+                const v = new THREE.Vector3();
+                for (let j = 0; j < pos.count; j++) {
+                    v.fromBufferAttribute(pos, j);
+                    v.normalize();
+                    v.multiplyScalar(radius + (Math.random() - 0.5) * (radius * 0.4)); // deform
+                    pos.setXYZ(j, v.x, v.y, v.z);
+                }
+                geometry.computeVertexNormals();
+
+                // Material tint based on ore slightly
+                const mat = baseMat.clone();
+                if (selectedOre.id !== 'iron') {
+                    // slight emission or color tint for rare ores
+                    const color = new THREE.Color(selectedOre.color);
+                    mat.color.lerp(color, 0.2);
+                    if(selectedOre.id === 'voidstone') {
+                        mat.emissive = color;
+                        mat.emissiveIntensity = 0.2;
+                    }
+                }
+
+                const mesh = new THREE.Mesh(geometry, mat);
+                
+                // Position randomly in a huge sphere, avoid center
+                let x, y, z, dist;
+                do {
+                    x = (Math.random() - 0.5) * 600;
+                    y = (Math.random() - 0.5) * 600;
+                    z = (Math.random() - 0.5) * 600;
+                    dist = Math.sqrt(x*x + y*y + z*z);
+                } while(dist < 50); // Keep starting area clear
+
+                mesh.position.set(x, y, z);
+                
+                // Random rotation speed
+                mesh.userData = {
+                    rotX: (Math.random() - 0.5) * 0.01,
+                    rotY: (Math.random() - 0.5) * 0.01,
+                    ore: selectedOre,
+                    health: radius * 20 // Bigger = harder to mine
+                };
+
+                scene.add(mesh);
+                asteroids.push(mesh);
+            }
+        }
+
+        function onWindowResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            composer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        function setupInputBindings() {
+            const onKeyDown = function (event) {
+                switch (event.code) {
+                    case 'ArrowUp': case 'KeyW': moveForward = true; break;
+                    case 'ArrowLeft': case 'KeyA': moveLeft = true; break;
+                    case 'ArrowDown': case 'KeyS': moveBackward = true; break;
+                    case 'ArrowRight': case 'KeyD': moveRight = true; break;
+                    case 'ShiftLeft': case 'ShiftRight': isSprinting = true; break;
+                    case 'Escape': 
+                        if (gameState.isPlaying) showMenu();
+                        break;
+                }
+            };
+
+            const onKeyUp = function (event) {
+                switch (event.code) {
+                    case 'ArrowUp': case 'KeyW': moveForward = false; break;
+                    case 'ArrowLeft': case 'KeyA': moveLeft = false; break;
+                    case 'ArrowDown': case 'KeyS': moveBackward = false; break;
+                    case 'ArrowRight': case 'KeyD': moveRight = false; break;
+                    case 'ShiftLeft': case 'ShiftRight': isSprinting = false; break;
+                }
+            };
+
+            document.addEventListener('keydown', onKeyDown);
+            document.addEventListener('keyup', onKeyUp);
+            
+            // Interaction
+            document.addEventListener('mousedown', (e) => {
+                if (!gameState.isPlaying || !controls.isLocked) return;
+                if (e.button === 0) mineAsteroid(); // Left click
+                if (e.button === 2) scanArea();    // Right click
+            });
+            
+            // Prevent context menu
+            document.addEventListener('contextmenu', e => e.preventDefault());
+
+            controls.addEventListener('lock', function () {
+                document.getElementById('ui-layer').style.display = 'block';
+                document.getElementById('helmet-grid').style.display = 'block';
+            });
+
+            controls.addEventListener('unlock', function () {
+                if (gameState.isPlaying) showMenu();
+            });
+        }
+
+        function mineAsteroid() {
+            // Raycast forward
+            raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+            const intersects = raycaster.intersectObjects(asteroids);
+            
+            const crosshair = document.getElementById('crosshair');
+            crosshair.classList.add('mining');
+            setTimeout(() => crosshair.classList.remove('mining'), 150);
+
+            if (intersects.length > 0 && intersects[0].distance < 30) {
+                playMineSound();
+                const hit = intersects[0];
+                const ast = hit.object;
+                
+                // Visual feedback (particles placeholder - just flash color)
+                const origColor = ast.material.emissive.getHex();
+                ast.material.emissive.setHex(0xffaa00);
+                setTimeout(() => ast.material.emissive.setHex(origColor), 100);
+
+                ast.userData.health -= 20;
+                
+                // Add jitter
+                ast.position.addScalar((Math.random() - 0.5) * 0.2);
+
+                if (ast.userData.health <= 0) {
+                    // Destroyed
+                    scene.remove(ast);
+                    asteroids = asteroids.filter(a => a !== ast);
+                    
+                    const ore = ast.userData.ore;
+                    gameState.inventory[ore.id]++;
+                    saveProgress();
+                    updateInventoryUI();
+                    showNotification(ore);
+                }
+            }
+        }
+
+        function scanArea() {
+            playScanSound();
+            document.body.classList.add('scanning');
+            setTimeout(() => document.body.classList.remove('scanning'), 2000);
+
+            // Find closest asteroid
+            let closest = null;
+            let minDist = Infinity;
+            
+            asteroids.forEach(ast => {
+                const dist = camera.position.distanceTo(ast.position);
+                if (dist < minDist) {
+                    minDist = dist;
+                    closest = ast;
+                }
+            });
+
+            if (closest && minDist < 200) {
+                const info = document.getElementById('target-info');
+                info.style.display = 'block';
+                info.innerHTML = `[СКАНИРОВАНИЕ...]<br>ОБЪЕКТ: АСТЕРОИД<br>ДИСТАНЦИЯ: ${Math.round(minDist)}m<br>ЯДРО: ПОТЕНЦИАЛЬНОЕ СКОПЛЕНИЕ`;
+                
+                // Highlight material temporarily
+                const origE = closest.material.emissive.clone();
+                closest.material.emissive.setHex(0x00ffff);
+                
+                setTimeout(() => {
+                    info.style.display = 'none';
+                    if(closest.parent) closest.material.emissive.copy(origE);
+                }, 3000);
+            }
+        }
+
+        function showNotification(ore) {
+            const area = document.getElementById('notifications-area');
+            const notif = document.createElement('div');
+            notif.className = 'notification bg-gray-900/80 border border-gray-600 rounded p-3 text-left w-full max-w-sm backdrop-blur-sm';
+            
+            // Format color to hex string for css
+            const colorStr = '#' + ore.color.toString(16).padStart(6, '0');
+            
+            notif.innerHTML = `
+                <div class="text-xs text-gray-400 mb-1">ОБНАРУЖЕН РЕСУРС</div>
+                <div class="font-bold text-lg" style="color: ${colorStr}">${ore.name}</div>
+                <div class="text-xs text-gray-300 mt-1">${ore.desc}</div>
+            `;
+            
+            area.appendChild(notif);
+            
+            // Remove after animation (4s total)
+            setTimeout(() => {
+                if(notif.parentNode) notif.parentNode.removeChild(notif);
+            }, 4000);
+        }
+
+        function updateInventoryUI() {
+            const list = document.getElementById('inventory-list');
+            list.innerHTML = '';
+            
+            ORE_TYPES.forEach(ore => {
+                const count = gameState.inventory[ore.id] || 0;
+                const colorStr = '#' + ore.color.toString(16).padStart(6, '0');
+                if (count > 0 || ore.id === 'iron') { // always show iron as base
+                    list.innerHTML += `
+                        <div class="flex justify-between items-center bg-black/30 p-1 px-2 rounded">
+                            <span style="color: ${colorStr}">${ore.name}</span>
+                            <span class="font-mono text-white">${count}</span>
+                        </div>
+                    `;
+                }
+            });
+        }
+
+        // Main Game Loop
+        function animate() {
+            requestAnimationFrame(animate);
+
+            if (!gameState.isPlaying) return;
+
+            const time = performance.now();
+            const delta = (time - prevTime) / 1000;
+
+            // Animate space dust slowly
+            if (particles) {
+                particles.rotation.y -= 0.005 * delta;
+                particles.rotation.x -= 0.002 * delta;
+            }
+
+            // Animate asteroids
+            asteroids.forEach(ast => {
+                ast.rotation.x += ast.userData.rotX;
+                ast.rotation.y += ast.userData.rotY;
+            });
+
+            // Physics / Movement
+            if (controls.isLocked) {
+                // Apply friction/drag in space (very low)
+                velocity.x -= velocity.x * 0.5 * delta;
+                velocity.z -= velocity.z * 0.5 * delta;
+                velocity.y -= velocity.y * 0.5 * delta; // 6DOF later maybe, now just height drag
+
+                direction.z = Number(moveForward) - Number(moveBackward);
+                direction.x = Number(moveRight) - Number(moveLeft);
+                direction.normalize();
+
+                const speed = isSprinting ? 80.0 : 30.0; // Acceleration force
+
+                if (moveForward || moveBackward) velocity.z -= direction.z * speed * delta;
+                if (moveLeft || moveRight) velocity.x -= direction.x * speed * delta;
+
+                // Apply velocity relative to camera facing
+                controls.moveRight(-velocity.x * delta);
+                controls.moveForward(-velocity.z * delta);
+                
+                // Target UI update if visible
+                const info = document.getElementById('target-info');
+                if(info.style.display !== 'none') {
+                    // raycast to see what we are looking at to update UI contextually
+                    raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+                    const intersects = raycaster.intersectObjects(asteroids);
+                    if(intersects.length > 0 && intersects[0].distance < 30) {
+                        document.getElementById('crosshair').style.borderColor = 'cyan';
+                    } else {
+                        document.getElementById('crosshair').style.borderColor = 'rgba(255,255,255,0.5)';
+                    }
+                }
+            }
+
+            prevTime = time;
+            
+            // Render via composer for FX
+            if(composer) composer.render(delta);
+        }
+
+
+        // --- UI & STATE FLOW ---
+        function startGame(isNew) {
+            if (isNew) {
+                gameState.inventory = { iron: 0, cobalt: 0, emerald: 0, voidstone: 0 };
+                saveProgress();
+                updateInventoryUI();
+            }
+            
+            document.getElementById('menu-layer').style.display = 'none';
+            document.getElementById('ui-layer').style.display = 'block';
+            gameState.isPlaying = true;
+            
+            initAudio();
+            if (!scene) init3D();
+            
+            // Lock pointer after a short delay to allow UI to hide cleanly
+            setTimeout(() => controls.lock(), 100);
+            prevTime = performance.now();
+        }
+
+        function showMenu() {
+            gameState.isPlaying = false;
+            document.getElementById('menu-layer').style.display = 'flex';
+            document.getElementById('ui-layer').style.display = 'none';
+            document.getElementById('helmet-grid').style.display = 'none';
+            if (controls.isLocked) controls.unlock();
+        }
+
+        // Event Listeners for UI
+        document.getElementById('btn-play').addEventListener('click', () => {
+            document.getElementById('loading-text').style.display = 'block';
+            document.getElementById('btn-play').style.display = 'none';
+            setTimeout(() => startGame(true), 500); // Fake load time
+        });
+
+        document.getElementById('btn-continue').addEventListener('click', () => {
+            if (!document.getElementById('btn-continue').disabled) {
+                startGame(false);
+            }
+        });
+
+        document.getElementById('btn-settings').addEventListener('click', () => {
+            const panel = document.getElementById('settings-panel');
+            panel.classList.toggle('hidden');
+        });
+
+        document.getElementById('setting-sound').addEventListener('change', (e) => {
+            gameState.audioEnabled = e.target.checked;
+            if(!gameState.audioEnabled && audioCtx) {
+                audioCtx.suspend();
+            } else if (gameState.audioEnabled && audioCtx) {
+                audioCtx.resume();
+            }
+        });
+
+        document.getElementById('setting-fx').addEventListener('change', (e) => {
+            gameState.fxEnabled = e.target.checked;
+            // Need to rebuild composer passes
+            if(composer) {
+                composer.passes = [];
+                composer.addPass(new THREE.RenderPass(scene, camera));
+                if (gameState.fxEnabled) {
+                    const effectPass = new THREE.ShaderPass(HelmetShader);
+                    effectPass.renderToScreen = true;
+                    composer.addPass(effectPass);
+                } else {
+                    const copyPass = new THREE.ShaderPass(THREE.CopyShader);
+                    copyPass.renderToScreen = true;
+                    composer.addPass(copyPass);
+                }
+            }
+        });
+
+        // Initialize App
+        window.onload = () => {
+            initFirebase();
+            updateInventoryUI();
+        };
+
+    </script>
+</body>
+</html>
